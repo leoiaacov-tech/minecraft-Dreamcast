@@ -19,10 +19,11 @@ KOS_INIT_FLAGS(INIT_DEFAULT);
 #define NEAR 0.15f
 #define FOCAL 380.0f
 
-enum { AIR, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, WATER, PLANK, COBBLE, NBLK };
+enum { AIR, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, WATER, PLANK, COBBLE, SNOW, BRICK, COAL, GOLD, DIAMOND, NBLK };
 static const uint32_t base_col[NBLK] = { 0, 0x58A838, 0x8B5A2B, 0x808080, 0xE0D08A,
-    0x6B4A2A, 0x2F8A2F, 0x3060E0, 0xC09A5A, 0x6A6A6A };
-static const int hotbar[8] = { GRASS, DIRT, STONE, COBBLE, PLANK, WOOD, LEAVES, SAND };
+    0x6B4A2A, 0x2F8A2F, 0x3060E0, 0xC09A5A, 0x6A6A6A,
+    0xF0F4FF, 0xA84434, 0x808080, 0x808080, 0x808080 };
+static const int hotbar[10] = { GRASS, DIRT, STONE, COBBLE, PLANK, WOOD, LEAVES, SAND, BRICK, SNOW };
 
 static uint8_t world[WW][WH][WD];
 
@@ -79,6 +80,13 @@ static void gen_world(void) {
                 else if (y < h) b = DIRT;
                 else b = (h <= SEA + 1) ? SAND : GRASS;
                 if (y >= 3 && y < h - 2 && noise3(x * 0.09f, y * 0.12f, z * 0.09f) > 0.7f) b = AIR;
+                if (b == STONE && y > 0) {
+                    uint32_t o = hash3(x / 2, y / 2, z / 2) % 100;
+                    if (o < 4) b = COAL;
+                    else if (o < 6 && y < 9) b = GOLD;
+                    else if (o == 6 && y < 6) b = DIAMOND;
+                }
+                if (b == GRASS && h >= 16) b = SNOW;
                 world[x][y][z] = (uint8_t)b;
             }
             for (int y = h + 1; y <= SEA; y++) world[x][y][z] = WATER;
@@ -99,8 +107,48 @@ static void gen_world(void) {
         }
 }
 
+/* ---------- texturas 16x16 generadas (atlas 128x128) ---------- */
+enum { T_GSIDE = NBLK, T_RINGS, T_WHITE };
+static pvr_ptr_t atlas;
+static uint16_t pix[128 * 128];
+static void make_atlas(void) {
+    for (int t = 0; t <= T_WHITE; t++)
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                uint32_t c = t < NBLK ? base_col[t] : 0xFFFFFF;
+                float v = 0.82f + 0.3f * rnd(x, t, y);
+                if (t == T_GSIDE) c = base_col[y < 3 + (int)(hash3(x, 1, 1) % 3) ? GRASS : DIRT];
+                if (t == T_RINGS) {
+                    int d = abs(x * 2 - 15) > abs(y * 2 - 15) ? abs(x * 2 - 15) : abs(y * 2 - 15);
+                    c = (d >= 13) ? base_col[WOOD] : base_col[PLANK];
+                    if (d % 6 == 1) v *= 0.7f;
+                }
+                if (t == WOOD && (x % 4 == 0)) v *= 0.65f;
+                if (t == PLANK && (y % 4 == 3 || (x == (y / 4) * 5 + 2))) v *= 0.6f;
+                if (t == COBBLE) v = 0.6f + 0.7f * rnd((x + y / 5) / 4, 9, y / 4);
+                if (t == BRICK && (y % 4 == 3 || (x + (y / 4) * 4) % 8 == 0)) { c = 0xC8C0B8; v = 1; }
+                if (t == LEAVES && rnd(x, 3, y) > 0.7f) v *= 0.55f;
+                if (t == WATER) v = 0.95f + ((x + y * 3) % 11 == 0 ? 0.25f : 0);
+                if (t >= COAL && t <= DIAMOND && rnd(x / 2, t, y / 2) > 0.72f)
+                    c = t == COAL ? 0x202020 : t == GOLD ? 0xFFD830 : 0x40F0E8;
+                if (t == T_WHITE) v = 1;
+                int r = ((c >> 16) & 255) * v, g = ((c >> 8) & 255) * v, b = (c & 255) * v;
+                if (r > 255) r = 255;
+                if (g > 255) g = 255;
+                if (b > 255) b = 255;
+                pix[((t / 8) * 16 + y) * 128 + (t % 8) * 16 + x] = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+            }
+    atlas = pvr_mem_malloc(sizeof pix);
+    pvr_txr_load(pix, atlas, sizeof pix);
+}
+static int tile_of(int b, int f) {
+    if (b == GRASS) return f == 2 ? GRASS : f == 3 ? DIRT : T_GSIDE;
+    if (b == WOOD && (f == 2 || f == 3)) return T_RINGS;
+    return b;
+}
+
 /* ---------- mallas por chunk ---------- */
-typedef struct { uint8_t x, y, z, f; uint32_t c; } Quad;
+typedef struct { uint8_t x, y, z, f, t; } Quad;
 typedef struct { Quad *q; int n, cap, dirty; } Chunk;
 static Chunk chunks[NCX][NCZ];
 
@@ -111,25 +159,13 @@ static const int8_t corners[6][4][3] = {
 static const int8_t nrm[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
 static const float shade[6] = { 0.8f, 0.8f, 1.0f, 0.5f, 0.65f, 0.65f };
 
-static uint32_t blockcol(int b, int f, int x, int y, int z) {
-    int t = b;
-    if (b == GRASS && f != 2) t = DIRT;
-    uint32_t c = base_col[t];
-    float v = (0.9f + 0.2f * rnd(x * 3 + f, y, z * 5)) * shade[f];
-    int r = (int)(((c >> 16) & 255) * v), g = (int)(((c >> 8) & 255) * v), bl = (int)((c & 255) * v);
-    if (r > 255) r = 255;
-    if (g > 255) g = 255;
-    if (bl > 255) bl = 255;
-    return (r << 16) | (g << 8) | bl;
-}
-
-static void addq(Chunk *ch, int x, int y, int z, int f, uint32_t c) {
+static void addq(Chunk *ch, int x, int y, int z, int f, int t) {
     if (ch->n == ch->cap) {
         ch->cap = ch->cap ? ch->cap * 2 : 1024;
         ch->q = (Quad *)realloc(ch->q, ch->cap * sizeof(Quad));
     }
     Quad *q = &ch->q[ch->n++];
-    q->x = x; q->y = y; q->z = z; q->f = f; q->c = c;
+    q->x = x; q->y = y; q->z = z; q->f = f; q->t = t;
 }
 
 static void build_chunk(int cx, int cz) {
@@ -143,7 +179,7 @@ static void build_chunk(int cx, int cz) {
                 for (int f = 0; f < 6; f++) {
                     int nb = getb(x + nrm[f][0], y + nrm[f][1], z + nrm[f][2]);
                     int vis = (b == WATER) ? (nb == AIR) : (nb == AIR || nb == WATER);
-                    if (vis) addq(ch, x, y, z, f, blockcol(b, f, x, y, z));
+                    if (vis) addq(ch, x, y, z, f, tile_of(b, f));
                 }
             }
     ch->dirty = 0;
@@ -189,21 +225,26 @@ static int raycast(float ox, float oy, float oz, float dx, float dy, float dz,
 }
 
 /* ---------- dibujo ---------- */
-static void sendv(float x, float y, float z, uint32_t argb, int eol) {
+static void sendv(float x, float y, float z, float u, float tv, uint32_t argb, uint32_t oargb, int eol) {
     pvr_vertex_t v;
     v.flags = eol ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-    v.x = x; v.y = y; v.z = z; v.u = 0; v.v = 0;
-    v.argb = argb; v.oargb = 0;
+    v.x = x; v.y = y; v.z = z; v.u = u; v.v = tv;
+    v.argb = argb; v.oargb = oargb;
     pvr_prim(&v, sizeof(v));
 }
-static void quad2d(float x0, float y0, float x1, float y1, float z, uint32_t argb) {
-    sendv(x0, y0, z, argb, 0);
-    sendv(x1, y0, z, argb, 0);
-    sendv(x0, y1, z, argb, 0);
-    sendv(x1, y1, z, argb, 1);
+static void quad2d_t(float x0, float y0, float x1, float y1, float z, uint32_t argb, int t) {
+    float u0 = (t % 8) / 8.0f + 0.001f, v0 = (t / 8) / 8.0f + 0.001f, u1 = u0 + 0.123f, v1 = v0 + 0.123f;
+    sendv(x0, y0, z, u0, v0, argb, 0, 0);
+    sendv(x1, y0, z, u1, v0, argb, 0, 0);
+    sendv(x0, y1, z, u0, v1, argb, 0, 0);
+    sendv(x1, y1, z, u1, v1, argb, 0, 1);
 }
+static void quad2d(float x0, float y0, float x1, float y1, float z, uint32_t argb) {
+    quad2d_t(x0, y0, x1, y1, z, argb, T_WHITE);
+}
+static float sky_r, sky_g, sky_b;
 
-typedef struct { float x, y, z; } V3;
+typedef struct { float x, y, z, u, v; } V3;
 static int clip_near(const V3 *in, V3 *out) {
     int n = 0;
     for (int i = 0; i < 4; i++) {
@@ -215,6 +256,8 @@ static int clip_near(const V3 *in, V3 *out) {
             out[n].x = a->x + (b->x - a->x) * t;
             out[n].y = a->y + (b->y - a->y) * t;
             out[n].z = NEAR;
+            out[n].u = a->u + (b->u - a->u) * t;
+            out[n].v = a->v + (b->v - a->v) * t;
             n++;
         }
     }
@@ -250,6 +293,11 @@ static int draw_world(float ex, float ey, float ez, float light) {
                 for (int k = 0; k < 4; k++) {
                     float wx = q->x + corners[q->f][k][0] - ex, wy = q->y + corners[q->f][k][1] - ey,
                           wz = q->z + corners[q->f][k][2] - ez;
+                    /* v hacia abajo en las caras laterales */
+                    const int8_t *p = corners[q->f][k];
+                    float tu = q->f < 2 ? p[2] : p[0], tv = (q->f == 2 || q->f == 3) ? p[2] : 1 - p[1];
+                    cam[k].u = (q->t % 8 + 0.01f + tu * 0.98f) / 8.0f;
+                    cam[k].v = (q->t / 8 + 0.01f + tv * 0.98f) / 8.0f;
                     cam[k].x = wx * rt[0] + wy * rt[1] + wz * rt[2];
                     cam[k].y = wx * up[0] + wy * up[1] + wz * up[2];
                     cam[k].z = wx * fw[0] + wy * fw[1] + wz * fw[2];
@@ -269,10 +317,13 @@ static int draw_world(float ex, float ey, float ez, float light) {
                     if (Y[k] <= 480) offb = 0;
                 }
                 if (offl || offr || offt || offb) continue;
-                uint32_t c = q->c;
-                int r = (int)(((c >> 16) & 255) * light), g = (int)(((c >> 8) & 255) * light),
-                    b = (int)((c & 255) * light);
-                uint32_t argb = 0xFF000000u | (r << 16) | (g << 8) | b;
+                float fog = (sqrtf(dx * dx + dz * dz) - RDIST * 0.55f) / (RDIST * 0.45f);
+                if (fog < 0) fog = 0;
+                if (fog > 1) fog = 1;
+                int k0 = (int)(255 * light * shade[q->f] * (1 - fog));
+                uint32_t argb = 0xFF000000u | (k0 << 16) | (k0 << 8) | k0;
+                uint32_t oc = ((int)(255 * sky_r * fog) << 16) | ((int)(255 * sky_g * fog) << 8)
+                              | (int)(255 * sky_b * fog);
                 /* tira: 0,1,n-1,2,n-2,... */
                 int order[8], m = 0, lo = 1, hi = n - 1;
                 order[m++] = 0;
@@ -280,7 +331,7 @@ static int draw_world(float ex, float ey, float ez, float light) {
                     order[m++] = lo++;
                     if (lo <= hi) order[m++] = hi--;
                 }
-                for (int k = 0; k < m; k++) sendv(X[order[k]], Y[order[k]], Z[order[k]], argb, k == m - 1);
+                for (int k = 0; k < m; k++) sendv(X[order[k]], Y[order[k]], Z[order[k]], cl[order[k]].u, cl[order[k]].v, argb, oc, k == m - 1);
                 drawn++;
             }
         }
@@ -290,12 +341,11 @@ static int draw_world(float ex, float ey, float ez, float light) {
 static void draw_hud(void) {
     quad2d(316, 238, 324, 242, 60.0f, 0xFFFFFFFF);
     quad2d(318, 234, 322, 246, 60.0f, 0xFFFFFFFF);
-    for (int i = 0; i < 8; i++) {
-        float x0 = 160 + i * 42, y0 = 430;
+    for (int i = 0; i < 10; i++) {
+        float x0 = 113 + i * 42, y0 = 430;
         uint32_t border = (i == slot) ? 0xFFFFFFFF : 0xFF202020;
         quad2d(x0 - 3, y0 - 3, x0 + 35, y0 + 35, 50.0f, border);
-        uint32_t c = base_col[hotbar[i]];
-        quad2d(x0, y0, x0 + 32, y0 + 32, 51.0f, 0xFF000000u | c);
+        quad2d_t(x0, y0, x0 + 32, y0 + 32, 51.0f, 0xFFFFFFFF, hotbar[i]);
     }
 }
 
@@ -308,7 +358,10 @@ int main(int argc, char **argv) {
 
     pvr_poly_cxt_t cxt;
     pvr_poly_hdr_t hdr;
-    pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
+    make_atlas();
+    pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED,
+                     128, 128, atlas, PVR_FILTER_NONE);
+    cxt.gen.specular = PVR_SPECULAR_ENABLE;
     cxt.gen.culling = PVR_CULLING_NONE;
     pvr_poly_compile(&hdr, &cxt);
 
@@ -353,8 +406,8 @@ int main(int argc, char **argv) {
             want_place = (st->buttons & CONT_B) != 0;
             if ((st->buttons & CONT_Y) && !(prev_btn & CONT_Y)) flying = !flying;
             int l = st->ltrig > 128, r = st->rtrig > 128;
-            if (l && !prev_l) slot = (slot + 7) % 8;
-            if (r && !prev_r) slot = (slot + 1) % 8;
+            if (l && !prev_l) slot = (slot + 9) % 10;
+            if (r && !prev_r) slot = (slot + 1) % 10;
             prev_l = l; prev_r = r;
             prev_btn = st->buttons;
         }
@@ -374,6 +427,11 @@ int main(int argc, char **argv) {
             if (vy < -40.0f) vy = -40.0f;
         }
         (void)mvy;
+        /* auto-salto al chocar con un escalon de 1 bloque */
+        if (!flying && onground && (vx != 0 || vz != 0)) {
+            float ax = px + vx * 0.08f, az = pz + vz * 0.08f;
+            if (collide(ax, py + 0.05f, az) && !collide(ax, py + 1.1f, az)) vy = 8.0f;
+        }
         float nx = px + vx * dt;
         if (!collide(nx, py, pz)) px = nx;
         float nz = pz + vz * dt;
@@ -410,7 +468,8 @@ int main(int argc, char **argv) {
         if (c < 0) c = 0;
         if (c > 1) c = 1;
         float light = 0.35f + 0.65f * c;
-        pvr_set_bg_color(lerpf(0.02f, 0.45f, c), lerpf(0.03f, 0.70f, c), lerpf(0.08f, 1.0f, c));
+        sky_r = lerpf(0.02f, 0.45f, c); sky_g = lerpf(0.03f, 0.70f, c); sky_b = lerpf(0.08f, 1.0f, c);
+        pvr_set_bg_color(sky_r, sky_g, sky_b);
 
         pvr_wait_ready();
         pvr_scene_begin();
