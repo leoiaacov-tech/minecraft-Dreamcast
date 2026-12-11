@@ -1,0 +1,5 @@
+VOXEL DREAMCAST v1
+1) Crea un repositorio en github.com y sube TODO el contenido de esta carpeta (incluida .github).
+2) Pestaña Actions > "Build Dreamcast CDI" > Run workflow. La primera vez tarda ~1 hora; luego unos minutos.
+3) Al terminar, baja el artefacto "voxel-dreamcast": trae minecraft.cdi.
+Controles: stick = mover | D-pad = mirar | A = saltar | X = romper | B = poner | L/R = cambiar bloque | Y = volar
