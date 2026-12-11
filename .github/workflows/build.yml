@@ -11,25 +11,31 @@ jobs:
       - name: Dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential texinfo libjpeg-dev libpng-dev libgmp-dev libmpfr-dev libmpc-dev libisl-dev wget curl git python3 patch bzip2 xz-utils gettext meson ninja-build libisofs-dev libisoburn-dev pkg-config genisoimage
+          sudo apt-get install -y build-essential texinfo libjpeg-dev libpng-dev libgmp-dev libmpfr-dev libmpc-dev libisl-dev wget curl git python3 patch bzip2 xz-utils gettext meson ninja-build libisofs-dev libisoburn-dev pkg-config genisoimage flex bison libelf-dev
           sudo mkdir -p /opt/toolchains/dc && sudo chown -R $USER /opt/toolchains/dc
       - name: Cache del compilador
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /opt/toolchains/dc
-          key: dc-toolchain-kos-v1
+          key: dc-toolchain-kos-v2
       - name: Compilador Dreamcast + KallistiOS (solo la primera vez, ~1 hora)
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 https://github.com/KallistiOS/KallistiOS.git /opt/toolchains/dc/kos
-          cd /opt/toolchains/dc/kos/utils/dc-chain
-          cp config.mk.stable.sample config.mk
-          make -j$(nproc)
+          cd /opt/toolchains/dc/kos/utils/kos-chain
+          cp Makefile.dreamcast.cfg Makefile.cfg
+          make
           cd /opt/toolchains/dc/kos
           cp doc/environ.sh.sample environ.sh
           source environ.sh
           make -j$(nproc)
+      - name: Guardar compilador
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /opt/toolchains/dc
+          key: dc-toolchain-kos-v2
       - name: Compilar juego
         run: |
           source /opt/toolchains/dc/kos/environ.sh
